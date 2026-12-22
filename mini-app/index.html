@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Launch payload</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #17202b; --muted: #5d6978;
+    --line: #d5dae1; --accent: #0b6b6b; --accent-ink: #ffffff; --err: #a32222;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11151a; --panel: #181d24; --ink: #e6eaf0; --muted: #94a0b0;
+      --line: #2b333d; --accent: #4fb3b3; --accent-ink: #0b1114; --err: #ff8a8a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  h2 { font-size: 1rem; margin: 28px 0 8px; }
+  .lead { color: var(--muted); margin: 0 0 28px; max-width: 62ch; }
+  label { display: block; font-weight: 600; margin: 16px 0 6px; }
+  .hint { font-weight: 400; color: var(--muted); }
+  textarea, input {
+    width: 100%; padding: 10px 12px; color: inherit; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px;
+    font: 14px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  textarea { resize: vertical; min-height: 84px; word-break: break-all; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border-radius: 6px;
+    padding: 9px 18px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--accent-ink);
+  }
+  button.quiet { background: transparent; color: var(--ink); border-color: var(--line); padding: 5px 12px; font-weight: 500; }
+  button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; font: inherit; font-weight: 500; }
+  .saved { margin: 16px 0 0; color: var(--muted); font-size: .9rem; }
+  .actions { margin-top: 20px; }
+  pre {
+    margin: 0; padding: 14px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    font: 13.5px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 28px 0 8px; }
+  .row h2 { margin: 0; }
+  .error { border-color: var(--err); color: var(--err); }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Launch payload</h1>
+  <p class="lead">Descifra el <code>lpl</code> en tu navegador y arma el <code>curl</code> para canjear el código por el token. El descifrado ocurre en tu navegador: el secret se guarda en este navegador (localStorage) y no se envía a ningún lado.</p>
+
+  <form id="form" autocomplete="off">
+    <label for="lpl">lpl <span class="hint">(se llena solo si abres la página con <code>?lpl=…</code>)</span></label>
+    <textarea id="lpl" spellcheck="false" required></textarea>
+
+    <div id="secretField">
+      <label for="secret">Launch secret <span class="hint">(se guarda en este navegador)</span></label>
+      <input id="secret" type="password" spellcheck="false" autocomplete="off" required>
+    </div>
+
+    <label for="base">URL de la plataforma <span class="hint">(opcional, para el curl)</span></label>
+    <input id="base" type="url" placeholder="https://tu-plataforma" spellcheck="false">
+
+    <p class="saved" id="saved" hidden>Launch secret guardado en este navegador. <button type="button" class="link" id="forget">Olvidar</button></p>
+
+    <div class="actions"><button type="submit" id="go">Descifrar</button></div>
+  </form>
+
+  <section id="result" hidden>
+    <div class="row">
+      <h2>curl</h2>
+      <button type="button" class="quiet" id="copy">Copiar curl</button>
+    </div>
+    <pre id="curl"></pre>
+
+    <h2>Qué pasó</h2>
+    <pre id="steps"></pre>
+
+    <h2>JSON descifrado</h2>
+    <pre id="json"></pre>
+  </section>
+
+  <section id="failure" hidden>
+    <h2>No se pudo completar</h2>
+    <pre id="error" class="error"></pre>
+  </section>
+</main>
+
+<script>
+const TOKEN_PATH = '/v2/public/external-application/auth/oauth2/user/token';
+// Versiones soportadas, en orden de prueba: la nueva (SHA-384) primero, luego la vieja (SHA-256).
+// El hash del HKDF del payload decide también el hash del HMAC de la firma.
+const VERSIONS = [384, 256];
+const enc = new TextEncoder();
+
+// ───────── descifrado ─────────
+
+// Acepta base64 estándar o URL-safe, con o sin padding. Un '+' sin escapar en la URL llega como espacio.
+function b64ToBytes(s) {
+  s = s.trim().replace(/=+$/, '').replace(/ /g, '+').replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(s + '='.repeat((4 - (s.length % 4)) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+// Base64( IV[12] + ciphertext + tag[16] ) -> bytes crudos
+function parsePayload(lpl) {
+  let raw;
+  try { raw = b64ToBytes(lpl); } catch { throw new Error('base64 inválido'); }
+  if (raw.length < 12 + 16) throw new Error('payload demasiado corto');
+  return raw;
+}
+
+// HKDF(SHA-<bits>): IKM = secret, salt = vacío, info = vacío, 32 bytes
+async function deriveKey(bits, ikm) {
+  const base = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-' + bits, salt: new Uint8Array(0), info: new Uint8Array(0) },
+    base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+}
+
+// AES-256-GCM: raw = IV[12] + ciphertext + tag[16]; null si el tag no coincide
+async function open(bits, ikm, raw) {
+  try {
+    const key = await deriveKey(bits, ikm);
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: raw.slice(0, 12), tagLength: 128 }, key, raw.slice(12));
+    return new Uint8Array(plain);
+  } catch { return null; }
+}
+
+// Prueba cada versión soportada; devuelve el JSON y el hash (256/384) con el que descifró
+async function decrypt(lpl, secret) {
+  if (!secret) throw new Error('falta el launch secret');
+  const raw = parsePayload(lpl);
+  for (const bits of VERSIONS) {
+    const plain = await open(bits, enc.encode(secret), raw);
+    if (plain) {
+      let json;
+      try { json = JSON.parse(new TextDecoder().decode(plain)); }
+      catch (e) { throw new Error('JSON inválido: ' + e.message); }
+      return { json, bits };
+    }
+  }
+  throw new Error(
+    'no se pudo descifrar: el tag GCM no coincide con ninguna versión soportada (SHA-384, SHA-256); ' +
+    `secret de ${[...secret].length} caracteres, payload de ${raw.length} bytes\n` +
+    await diagnose(raw, secret));
+}
+
+// Solo se usa cuando falla: prueba variantes típicas para ver cuál sí descifra
+async function diagnose(raw, secret) {
+  const t = secret.trim();
+  const forms = [['el secret como UTF-8', enc.encode(secret)]];
+  if (t !== secret) forms.push(['el secret sin espacios/saltos de línea', enc.encode(t)]);
+  if (/^([0-9a-fA-F]{2})+$/.test(t)) {
+    forms.push(['el secret decodificado como hex', Uint8Array.from(t.match(/../g), (h) => parseInt(h, 16))]);
+  }
+  try { forms.push(['el secret decodificado como base64', b64ToBytes(t)]); } catch {}
+
+  const ok = [];
+  for (const bits of [256, 384, 512]) {
+    for (const [label, ikm] of forms) {
+      if (await open(bits, ikm, raw)) ok.push(`HKDF-SHA${bits} con ${label}`);
+    }
+  }
+  return ok.length
+    ? 'Diagnóstico: SÍ descifra con: ' + ok.join('; ')
+    : 'Diagnóstico: probé HKDF-SHA256/384/512 con el secret como UTF-8, hex y base64 y ninguna variante descifra → este secret no es el que cifró el payload (o el payload es de otra aplicación).';
+}
+
+// ───────── firma y reporte ─────────
+
+// Base64(HMAC-SHA<bits>(msg, secret)): 44 caracteres con SHA-256, 64 con SHA-384
+async function hmacB64(bits, secret, msg) {
+  const key = await crypto.subtle.importKey(
+    'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-' + bits }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
+  return btoa(String.fromCharCode(...sig));
+}
+
+// Busca una clave (sin importar mayúsculas, '_' o '-') en el JSON, también en objetos anidados
+function find(v, names) {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  for (const [k, val] of Object.entries(v)) {
+    if (names.includes(k.toLowerCase().replace(/[_-]/g, ''))) return val;
+  }
+  for (const val of Object.values(v)) {
+    const f = find(val, names);
+    if (f !== undefined) return f;
+  }
+  return undefined;
+}
+
+const asText = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
+
+async function report(json, bits, secret, base) {
+  // el código viene en oneTimeCode.value
+  const oc = find(json, ['onetimecode']);
+  let code = oc !== undefined ? (find(oc, ['value']) ?? oc) : find(json, ['securitycode', 'code', 'otc']);
+
+  let curl, sigLen = '-';
+  if (code !== undefined) {
+    code = asText(code);
+    const sig = await hmacB64(bits, secret, code);
+    sigLen = sig.length;
+    const host = (base || 'https://<platform-host>').replace(/\/+$/, '');
+    const body = JSON.stringify({ securityCode: code, signature: sig });
+    curl = `curl -X POST '${host}${TOKEN_PATH}' \\\n  -H 'Content-Type: application/json' \\\n  -d '${body}'`;
+  } else {
+    curl = '✗ no encontré el security code en el JSON (mira las claves en "JSON descifrado")';
+  }
+
+  const field = (names) => { const v = find(json, names); return v === undefined ? '?' : asText(v); };
+  const steps = [
+    `versión detectada: ${bits === 256 ? 'v1 (SHA-256)' : 'v2 (SHA-384)'}`,
+    '1. lpl recibido → base64 decode → IV (12 B) + ciphertext/tag',
+    `2. clave AES-256 = HKDF-SHA${bits}(launch secret)`,
+    '3. AES-256-GCM descifrado OK',
+    `4. firma = HMAC-SHA${bits}(code, launch secret) → base64 (${sigLen} caracteres)`,
+    `userId:    ${field(['userid', 'user', 'uid', 'sub'])}`,
+    `tenantId:  ${field(['tenantid', 'tenant', 'organizationid', 'orgid'])}`,
+    `issuedAt:  ${field(['issuedat', 'iat', 'issued', 'createdat'])}`,
+    `expiresAt: ${field(['expiresat', 'exp', 'expiry', 'expiration'])}`,
+  ].join('\n');
+
+  return { curl, steps, json: JSON.stringify(json, null, 2) };
+}
+
+// ───────── página ─────────
+
+if (typeof document !== 'undefined') {
+  const $ = (id) => document.getElementById(id);
+  const SECRET_KEY = 'lpl.secret';
+  const params = new URLSearchParams(location.search);
+
+  const getSecret = () => { try { return localStorage.getItem(SECRET_KEY) || ''; } catch { return ''; } };
+  const saveSecret = (v) => { try { localStorage.setItem(SECRET_KEY, v); } catch {} };
+  const clearSecret = () => { try { localStorage.removeItem(SECRET_KEY); } catch {} };
+
+  // Con el secret guardado, el form ya no lo pide (y el campo oculto no debe bloquear el submit).
+  function syncSecretField() {
+    const stored = getSecret() !== '';
+    $('secretField').hidden = stored;
+    $('secret').required = !stored;
+    $('saved').hidden = !stored;
+  }
+
+  $('lpl').value = (params.get('lpl') || '').replace(/ /g, '+');
+  try { $('base').value = params.get('base') || localStorage.getItem('lpl.base') || ''; } catch {}
+  syncSecretField();
+  if (!$('lpl').value) $('lpl').focus();
+  else if (!$('secretField').hidden) $('secret').focus();
+  else $('go').focus();
+
+  $('form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    $('result').hidden = true;
+    $('failure').hidden = true;
+    const base = $('base').value.trim();
+    try { localStorage.setItem('lpl.base', base); } catch {}
+
+    // si no hay secret guardado, se toma del campo y se guarda para las próximas veces
+    let secret = getSecret();
+    if (!secret) {
+      secret = $('secret').value;
+      if (secret) {
+        saveSecret(secret);
+        if (getSecret()) { $('secret').value = ''; syncSecretField(); }
+      }
+    }
+
+    try {
+      const { json, bits } = await decrypt($('lpl').value, secret);
+      const r = await report(json, bits, secret, base);
+      $('curl').textContent = r.curl;
+      $('steps').textContent = r.steps;
+      $('json').textContent = r.json;
+      $('result').hidden = false;
+    } catch (e) {
+      $('error').textContent = '✗ ' + e.message;
+      $('failure').hidden = false;
+    }
+  });
+
+  $('forget').addEventListener('click', () => {
+    clearSecret();
+    syncSecretField();
+    $('result').hidden = true;
+    $('failure').hidden = true;
+    $('secret').focus();
+  });
+
+  $('copy').addEventListener('click', async () => {
+    const btn = $('copy');
+    try { await navigator.clipboard.writeText($('curl').textContent); btn.textContent = 'Copiado'; }
+    catch { btn.textContent = 'No se pudo copiar'; }
+    setTimeout(() => { btn.textContent = 'Copiar curl'; }, 1600);
+  });
+}
+</script>
+</body>
+</html>
